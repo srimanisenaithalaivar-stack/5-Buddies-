@@ -1,0 +1,292 @@
+{
+  "entities": {
+    "MemberSlot": {
+      "title": "MemberSlot",
+      "description": "One of the five fixed membership slots (slot_1 through slot_5) for OUR GANG.",
+      "type": "object",
+      "properties": {
+        "slotNumber": { "type": "integer", "description": "Slot index 1..5 (1 is permanent Owner)" },
+        "role": { "type": "string", "enum": ["owner", "member"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "claimedUid": { "type": "string", "description": "Firebase Auth UID bound to this slot" },
+        "assignedEmail": { "type": "string", "description": "Optional owner-assigned Google email for preview access" },
+        "displayLabel": { "type": "string", "description": "Member slot label without exposing phone list" },
+        "sessionEpoch": { "type": "integer", "description": "Incremented by owner to revoke active sessions" },
+        "memberUids": { "type": "string", "description": "List of active member UIDs (max 5)" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["slotNumber", "role", "status", "sessionEpoch", "createdAt", "updatedAt"]
+    },
+    "AuthorizedMember": {
+      "title": "AuthorizedMember",
+      "description": "Authorized member credential and E2EE public key metadata bound to a Firebase UID.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "slotId": { "type": "string" },
+        "slotNumber": { "type": "integer" },
+        "role": { "type": "string", "enum": ["owner", "member"] },
+        "status": { "type": "string", "enum": ["active", "suspended"] },
+        "sessionEpoch": { "type": "integer" },
+        "publicKeyJson": { "type": "string" },
+        "keyFingerprint": { "type": "string" },
+        "authMethod": { "type": "string", "enum": ["phone", "google"] },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "slotId", "slotNumber", "role", "status", "sessionEpoch", "createdAt", "updatedAt"]
+    },
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Member profile visible to the five OUR GANG members.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "displayName": { "type": "string" },
+        "about": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "role": { "type": "string", "enum": ["owner", "member"] },
+        "online": { "type": "boolean" },
+        "lastSeen": { "type": "string", "format": "date-time" },
+        "lastSeenPrivacy": { "type": "string", "enum": ["EVERYONE", "HIDDEN"] },
+        "readReceiptsEnabled": { "type": "boolean" },
+        "notificationsMuted": { "type": "boolean" },
+        "fcmToken": { "type": "string" },
+        "keyFingerprint": { "type": "string" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "role", "online", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII and encrypted E2EE key backup for a member.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string" },
+        "phoneMasked": { "type": "string" },
+        "email": { "type": "string" },
+        "encryptedKeyBackup": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "createdAt", "updatedAt"]
+    },
+    "Group": {
+      "title": "Group",
+      "description": "The single permanent OUR GANG group document.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "photoUrl": { "type": "string" },
+        "announcement": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "memberUids": { "type": "string" },
+        "suspendedUids": { "type": "string" },
+        "maxUploadBytes": { "type": "integer" },
+        "maintenanceMode": { "type": "boolean" },
+        "keyEpoch": { "type": "integer" },
+        "encryptedGroupKeys": { "type": "string" },
+        "typingUids": { "type": "string" },
+        "lastMessagePreview": { "type": "string" },
+        "lastMessageSender": { "type": "string" },
+        "lastMessageAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "ownerUid", "memberUids", "maxUploadBytes", "maintenanceMode", "keyEpoch", "createdAt", "updatedAt"]
+    },
+    "Message": {
+      "title": "Message",
+      "description": "Encrypted or system group message in OUR GANG.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "senderPhotoUrl": { "type": "string" },
+        "type": { "type": "string", "enum": ["TEXT", "IMAGE", "VIDEO", "DOCUMENT", "AUDIO", "VOICE", "SYSTEM"] },
+        "ciphertext": { "type": "string" },
+        "keyEpoch": { "type": "integer" },
+        "replyToId": { "type": "string" },
+        "replyToSender": { "type": "string" },
+        "replyToPreview": { "type": "string" },
+        "forwardedFrom": { "type": "string" },
+        "attachmentId": { "type": "string" },
+        "attachmentName": { "type": "string" },
+        "attachmentMime": { "type": "string" },
+        "attachmentSize": { "type": "integer" },
+        "attachmentDurationMs": { "type": "integer" },
+        "storagePath": { "type": "string" },
+        "fileSha256": { "type": "string" },
+        "reactions": { "type": "string" },
+        "deletedForUids": { "type": "string" },
+        "deletedForEveryone": { "type": "boolean" },
+        "edited": { "type": "boolean" },
+        "deliveredToUids": { "type": "string" },
+        "readByUids": { "type": "string" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "senderId", "senderName", "type", "ciphertext", "keyEpoch", "deletedForEveryone", "edited", "memberUids", "createdAt", "updatedAt"]
+    },
+    "Attachment": {
+      "title": "Attachment",
+      "description": "Metadata and transfer state for large encrypted media/document uploads.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "uploaderId": { "type": "string" },
+        "fileName": { "type": "string" },
+        "mimeType": { "type": "string" },
+        "sizeBytes": { "type": "integer" },
+        "sha256": { "type": "string" },
+        "storagePath": { "type": "string" },
+        "downloadUrl": { "type": "string" },
+        "uploadStatus": { "type": "string", "enum": ["UPLOADING", "PAUSED", "COMPLETED", "FAILED"] },
+        "failureReason": { "type": "string" },
+        "keyEpoch": { "type": "integer" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "uploaderId", "fileName", "mimeType", "sizeBytes", "sha256", "storagePath", "uploadStatus", "memberUids", "createdAt", "updatedAt"]
+    },
+    "CallSession": {
+      "title": "CallSession",
+      "description": "WebRTC call signaling document and call log entry.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "callerId": { "type": "string" },
+        "callerName": { "type": "string" },
+        "callType": { "type": "string", "enum": ["VOICE_1TO1", "VIDEO_1TO1", "VOICE_GROUP", "VIDEO_GROUP"] },
+        "status": { "type": "string", "enum": ["RINGING", "ACTIVE", "ENDED", "MISSED", "DECLINED"] },
+        "targetUids": { "type": "string" },
+        "activeParticipantUids": { "type": "string" },
+        "sdpOffer": { "type": "string" },
+        "sdpAnswer": { "type": "string" },
+        "durationSec": { "type": "integer" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "callerId", "callerName", "callType", "status", "memberUids", "createdAt", "updatedAt"]
+    },
+    "IceCandidate": {
+      "title": "IceCandidate",
+      "description": "WebRTC ICE candidate exchanged during a call.",
+      "type": "object",
+      "properties": {
+        "senderId": { "type": "string" },
+        "sdpMid": { "type": "string" },
+        "sdpMLineIndex": { "type": "integer" },
+        "candidate": { "type": "string" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["senderId", "sdpMid", "sdpMLineIndex", "candidate", "memberUids", "createdAt"]
+    },
+    "AppNotification": {
+      "title": "AppNotification",
+      "description": "Targeted notification event for an authorized member.",
+      "type": "object",
+      "properties": {
+        "groupId": { "type": "string" },
+        "recipientUid": { "type": "string" },
+        "senderId": { "type": "string" },
+        "senderName": { "type": "string" },
+        "type": { "type": "string", "enum": ["MESSAGE", "CALL", "MISSED_CALL", "ANNOUNCEMENT", "SECURITY"] },
+        "title": { "type": "string" },
+        "body": { "type": "string" },
+        "read": { "type": "boolean" },
+        "memberUids": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["groupId", "recipientUid", "senderId", "type", "title", "read", "memberUids", "createdAt"]
+    },
+    "OwnerSettings": {
+      "title": "OwnerSettings",
+      "description": "Administrative configuration managed exclusively by Member 1 Owner.",
+      "type": "object",
+      "properties": {
+        "ownerUid": { "type": "string" },
+        "maxAttachmentBytes": { "type": "integer" },
+        "maintenanceMode": { "type": "boolean" },
+        "maintenanceMessage": { "type": "string" },
+        "autoCacheCleanDays": { "type": "integer" },
+        "allowLargeVideoUploads": { "type": "boolean" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerUid", "maxAttachmentBytes", "maintenanceMode", "autoCacheCleanDays", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Append-only security, upload failure, and administrative audit trail.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string" },
+        "ownerUid": { "type": "string" },
+        "category": { "type": "string", "enum": ["AUTH", "ADMIN", "UPLOAD_ERROR", "SECURITY", "CALL"] },
+        "summary": { "type": "string" },
+        "details": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "category", "summary", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/memberSlots/{slotId}": {
+      "schema": { "$ref": "#/entities/MemberSlot" },
+      "description": "Five fixed slots (slot_1..slot_5) enforcing maximum 5-member membership."
+    },
+    "/authorizedMembers/{uid}": {
+      "schema": { "$ref": "#/entities/AuthorizedMember" },
+      "description": "Server-validated member authorization and role binding."
+    },
+    "/users/{uid}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Member profiles for the five OUR GANG members."
+    },
+    "/users/{uid}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Owner/self-only isolated PII and encrypted E2EE key recovery backup."
+    },
+    "/groups/{groupId}": {
+      "schema": { "$ref": "#/entities/Group" },
+      "description": "Single permanent group document (groupId == 'our_gang')."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/Message" },
+      "description": "Encrypted OUR GANG messages with receipts, replies, and reactions."
+    },
+    "/attachments/{attachmentId}": {
+      "schema": { "$ref": "#/entities/Attachment" },
+      "description": "Large attachment metadata and upload/integrity records."
+    },
+    "/calls/{callId}": {
+      "schema": { "$ref": "#/entities/CallSession" },
+      "description": "WebRTC call signaling and call history."
+    },
+    "/calls/{callId}/iceCandidates/{candidateId}": {
+      "schema": { "$ref": "#/entities/IceCandidate" },
+      "description": "WebRTC ICE candidates for a call."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/AppNotification" },
+      "description": "Per-member notification queue."
+    },
+    "/ownerSettings/{settingId}": {
+      "schema": { "$ref": "#/entities/OwnerSettings" },
+      "description": "Owner-controlled attachment limits and maintenance settings."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only security and upload error telemetry for Owner."
+    }
+  }
+}

@@ -1,0 +1,578 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+
+    // Global safety net: deny everything by default
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // --- GLOBAL PRIMITIVE HELPERS ---
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    // Server-side 5-member E.164 allowlist (never shipped in client code)
+    function isAllowlistedPhoneToken() {
+      return isSignedIn() &&
+             'phone_number' in request.auth.token &&
+             request.auth.token.phone_number is string &&
+             request.auth.token.phone_number in [
+               '+919867890135',
+               '+918082017842',
+               '+917977942002',
+               '+919321013301',
+               '+919423577601'
+             ];
+    }
+
+    function isOwnerPhoneToken() {
+      return isSignedIn() &&
+             'phone_number' in request.auth.token &&
+             request.auth.token.phone_number == '+919867890135';
+    }
+
+    function isOwnerEmailToken() {
+      return isSignedIn() &&
+             'email' in request.auth.token &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email == 'pillai.raja@gmail.com' &&
+             request.auth.token.email_verified == true;
+    }
+
+    function hasVerifiedEmailToken() {
+      return isSignedIn() &&
+             'email' in request.auth.token &&
+             'email_verified' in request.auth.token &&
+             request.auth.token.email_verified == true;
+    }
+
+    function isAllowedCallerKind() {
+      return isOwnerToken() || isAllowlistedPhoneToken() || hasVerifiedEmailToken();
+    }
+
+    // Member 1 is permanently the Owner
+    function isOwnerToken() {
+      return isOwnerPhoneToken() || isOwnerEmailToken();
+    }
+
+    function expectedSlotForPhone(phone) {
+      return phone == '+919867890135' ? 'slot_1' :
+             phone == '+918082017842' ? 'slot_2' :
+             phone == '+917977942002' ? 'slot_3' :
+             phone == '+919321013301' ? 'slot_4' :
+             phone == '+919423577601' ? 'slot_5' : 'none';
+    }
+
+    function expectedSlotNumberForPhone(phone) {
+      return phone == '+919867890135' ? 1 :
+             phone == '+918082017842' ? 2 :
+             phone == '+917977942002' ? 3 :
+             phone == '+919321013301' ? 4 :
+             phone == '+919423577601' ? 5 : 0;
+    }
+
+    function isOwner() {
+      return isOwnerToken() || (
+        isSignedIn() &&
+        exists(/databases/$(database)/documents/authorizedMembers/$(request.auth.uid)) &&
+        get(/databases/$(database)/documents/authorizedMembers/$(request.auth.uid)).data.role == 'owner' &&
+        get(/databases/$(database)/documents/authorizedMembers/$(request.auth.uid)).data.status == 'active'
+      );
+    }
+
+    function isAuthorizedActiveMember() {
+      return isSignedIn() && (
+        isOwnerToken() ||
+        (
+          exists(/databases/$(database)/documents/authorizedMembers/$(request.auth.uid)) &&
+          get(/databases/$(database)/documents/authorizedMembers/$(request.auth.uid)).data.status == 'active'
+        )
+      );
+    }
+
+    function isOurGangGroup(groupId) {
+      return groupId == 'our_gang';
+    }
+
+    function isActiveInGroup() {
+      let grp = get(/databases/$(database)/documents/groups/our_gang).data;
+      return isSignedIn() &&
+             request.auth.uid in grp.memberUids &&
+             !(request.auth.uid in grp.suspendedUids);
+    }
+
+    function isBoundedStringList(lst, maxSize) {
+      return lst is list &&
+             lst.size() <= maxSize &&
+             (lst.size() == 0 || lst[0] is string);
+    }
+
+    function isTimestampValid(ts) {
+      return ts is timestamp && ts <= request.time;
+    }
+
+    // --- VALIDATION HELPERS ---
+
+    function isValidMemberSlot(data, slotId) {
+      return slotId in ['slot_1', 'slot_2', 'slot_3', 'slot_4', 'slot_5'] &&
+             data.slotNumber is int && data.slotNumber >= 1 && data.slotNumber <= 5 &&
+             data.role in ['owner', 'member'] &&
+             (data.slotNumber == 1 ? data.role == 'owner' : data.role == 'member') &&
+             data.status in ['active', 'suspended'] &&
+             data.sessionEpoch is int && data.sessionEpoch >= 1 &&
+             (!('claimedUid' in data) || (data.claimedUid is string && data.claimedUid.size() <= 128)) &&
+             (!('assignedEmail' in data) || (data.assignedEmail is string && data.assignedEmail.size() <= 200)) &&
+             (!('displayLabel' in data) || (data.displayLabel is string && data.displayLabel.size() <= 80)) &&
+             (!('memberUids' in data) || isBoundedStringList(data.memberUids, 5)) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidAuthorizedMember(data, uid) {
+      return data.uid == uid &&
+             data.slotId in ['slot_1', 'slot_2', 'slot_3', 'slot_4', 'slot_5'] &&
+             data.slotNumber is int && data.slotNumber >= 1 && data.slotNumber <= 5 &&
+             data.role in ['owner', 'member'] &&
+             (data.slotNumber == 1 ? data.role == 'owner' : data.role == 'member') &&
+             data.status in ['active', 'suspended'] &&
+             data.sessionEpoch is int && data.sessionEpoch >= 1 &&
+             data.authMethod in ['phone', 'google'] &&
+             (!('publicKeyJson' in data) || (data.publicKeyJson is string && data.publicKeyJson.size() <= 4096)) &&
+             (!('keyFingerprint' in data) || (data.keyFingerprint is string && data.keyFingerprint.size() <= 128)) &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidUserProfile(data, uid) {
+      return data.uid == uid &&
+             data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 60 &&
+             data.role in ['owner', 'member'] &&
+             data.online is bool &&
+             (!('about' in data) || (data.about is string && data.about.size() <= 200)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1024)) &&
+             (!('lastSeen' in data) || isTimestampValid(data.lastSeen)) &&
+             (!('lastSeenPrivacy' in data) || data.lastSeenPrivacy in ['EVERYONE', 'HIDDEN']) &&
+             (!('readReceiptsEnabled' in data) || data.readReceiptsEnabled is bool) &&
+             (!('notificationsMuted' in data) || data.notificationsMuted is bool) &&
+             (!('fcmToken' in data) || (data.fcmToken is string && data.fcmToken.size() <= 512)) &&
+             (!('keyFingerprint' in data) || (data.keyFingerprint is string && data.keyFingerprint.size() <= 128)) &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidUserPrivateInfo(data, uid) {
+      return data.uid == uid &&
+             (!('phoneMasked' in data) || (data.phoneMasked is string && data.phoneMasked.size() <= 32)) &&
+             (!('email' in data) || (data.email is string && data.email.size() <= 200)) &&
+             (!('encryptedKeyBackup' in data) || (data.encryptedKeyBackup is string && data.encryptedKeyBackup.size() <= 8192)) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidGroup(data) {
+      return data.name is string && data.name.size() >= 1 && data.name.size() <= 60 &&
+             data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             isBoundedStringList(data.memberUids, 5) &&
+             (!('suspendedUids' in data) || isBoundedStringList(data.suspendedUids, 5)) &&
+             (!('photoUrl' in data) || (data.photoUrl is string && data.photoUrl.size() <= 1024)) &&
+             (!('announcement' in data) || (data.announcement is string && data.announcement.size() <= 1000)) &&
+             data.maxUploadBytes is int && data.maxUploadBytes >= 1048576 && data.maxUploadBytes <= 5368709120 &&
+             data.maintenanceMode is bool &&
+             data.keyEpoch is int && data.keyEpoch >= 1 &&
+             (!('encryptedGroupKeys' in data) || data.encryptedGroupKeys is map) &&
+             (!('typingUids' in data) || isBoundedStringList(data.typingUids, 5)) &&
+             (!('lastMessagePreview' in data) || (data.lastMessagePreview is string && data.lastMessagePreview.size() <= 200)) &&
+             (!('lastMessageSender' in data) || (data.lastMessageSender is string && data.lastMessageSender.size() <= 60)) &&
+             (!('lastMessageAt' in data) || isTimestampValid(data.lastMessageAt)) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidMessage(data) {
+      return isOurGangGroup(data.groupId) &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 60 &&
+             (!('senderPhotoUrl' in data) || (data.senderPhotoUrl is string && data.senderPhotoUrl.size() <= 1024)) &&
+             data.type in ['TEXT', 'IMAGE', 'VIDEO', 'DOCUMENT', 'AUDIO', 'VOICE', 'SYSTEM'] &&
+             data.ciphertext is string && data.ciphertext.size() >= 1 && data.ciphertext.size() <= 65536 &&
+             data.keyEpoch is int && data.keyEpoch >= 1 &&
+             (!('replyToId' in data) || (data.replyToId is string && data.replyToId.size() <= 128)) &&
+             (!('replyToSender' in data) || (data.replyToSender is string && data.replyToSender.size() <= 60)) &&
+             (!('replyToPreview' in data) || (data.replyToPreview is string && data.replyToPreview.size() <= 200)) &&
+             (!('forwardedFrom' in data) || (data.forwardedFrom is string && data.forwardedFrom.size() <= 60)) &&
+             (!('attachmentId' in data) || (data.attachmentId is string && data.attachmentId.size() <= 128)) &&
+             (!('attachmentName' in data) || (data.attachmentName is string && data.attachmentName.size() <= 255)) &&
+             (!('attachmentMime' in data) || (data.attachmentMime is string && data.attachmentMime.size() <= 128)) &&
+             (!('attachmentSize' in data) || (data.attachmentSize is int && data.attachmentSize >= 0 && data.attachmentSize <= 5368709120)) &&
+             (!('attachmentDurationMs' in data) || (data.attachmentDurationMs is int && data.attachmentDurationMs >= 0)) &&
+             (!('storagePath' in data) || (data.storagePath is string && data.storagePath.size() <= 512)) &&
+             (!('fileSha256' in data) || (data.fileSha256 is string && data.fileSha256.size() <= 128)) &&
+             (!('reactions' in data) || data.reactions is map) &&
+             (!('deletedForUids' in data) || isBoundedStringList(data.deletedForUids, 5)) &&
+             data.deletedForEveryone is bool &&
+             data.edited is bool &&
+             (!('deliveredToUids' in data) || isBoundedStringList(data.deliveredToUids, 5)) &&
+             (!('readByUids' in data) || isBoundedStringList(data.readByUids, 5)) &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidAttachment(data) {
+      return isOurGangGroup(data.groupId) &&
+             data.uploaderId is string && data.uploaderId.size() >= 1 && data.uploaderId.size() <= 128 &&
+             data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 255 &&
+             data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 128 &&
+             data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 5368709120 &&
+             data.sha256 is string && data.sha256.size() <= 128 &&
+             data.storagePath is string && data.storagePath.size() >= 1 && data.storagePath.size() <= 512 &&
+             (!('downloadUrl' in data) || (data.downloadUrl is string && data.downloadUrl.size() <= 2048)) &&
+             data.uploadStatus in ['UPLOADING', 'PAUSED', 'COMPLETED', 'FAILED'] &&
+             (!('failureReason' in data) || (data.failureReason is string && data.failureReason.size() <= 500)) &&
+             (!('keyEpoch' in data) || (data.keyEpoch is int && data.keyEpoch >= 1)) &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidCallSession(data) {
+      return isOurGangGroup(data.groupId) &&
+             data.callerId is string && data.callerId.size() >= 1 && data.callerId.size() <= 128 &&
+             data.callerName is string && data.callerName.size() >= 1 && data.callerName.size() <= 60 &&
+             data.callType in ['VOICE_1TO1', 'VIDEO_1TO1', 'VOICE_GROUP', 'VIDEO_GROUP'] &&
+             data.status in ['RINGING', 'ACTIVE', 'ENDED', 'MISSED', 'DECLINED'] &&
+             (!('targetUids' in data) || isBoundedStringList(data.targetUids, 5)) &&
+             (!('activeParticipantUids' in data) || isBoundedStringList(data.activeParticipantUids, 5)) &&
+             (!('sdpOffer' in data) || (data.sdpOffer is string && data.sdpOffer.size() <= 32768)) &&
+             (!('sdpAnswer' in data) || (data.sdpAnswer is string && data.sdpAnswer.size() <= 32768)) &&
+             (!('durationSec' in data) || (data.durationSec is int && data.durationSec >= 0)) &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidIceCandidate(data) {
+      return data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.sdpMid is string && data.sdpMid.size() <= 64 &&
+             data.sdpMLineIndex is int && data.sdpMLineIndex >= 0 &&
+             data.candidate is string && data.candidate.size() >= 1 && data.candidate.size() <= 2048 &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt);
+    }
+
+    function isValidNotification(data) {
+      return isOurGangGroup(data.groupId) &&
+             data.recipientUid is string && data.recipientUid.size() >= 1 && data.recipientUid.size() <= 128 &&
+             data.senderId is string && data.senderId.size() >= 1 && data.senderId.size() <= 128 &&
+             data.type in ['MESSAGE', 'CALL', 'MISSED_CALL', 'ANNOUNCEMENT', 'SECURITY'] &&
+             data.title is string && data.title.size() >= 1 && data.title.size() <= 120 &&
+             (!('body' in data) || (data.body is string && data.body.size() <= 500)) &&
+             data.read is bool &&
+             isBoundedStringList(data.memberUids, 5) &&
+             isTimestampValid(data.createdAt);
+    }
+
+    function isValidOwnerSettings(data) {
+      return data.ownerUid is string && data.ownerUid.size() >= 1 && data.ownerUid.size() <= 128 &&
+             data.maxAttachmentBytes is int && data.maxAttachmentBytes >= 1048576 && data.maxAttachmentBytes <= 5368709120 &&
+             data.maintenanceMode is bool &&
+             (!('maintenanceMessage' in data) || (data.maintenanceMessage is string && data.maintenanceMessage.size() <= 500)) &&
+             data.autoCacheCleanDays is int && data.autoCacheCleanDays >= 0 && data.autoCacheCleanDays <= 365 &&
+             (!('allowLargeVideoUploads' in data) || data.allowLargeVideoUploads is bool) &&
+             isTimestampValid(data.updatedAt);
+    }
+
+    function isValidAuditLog(data) {
+      return data.actorUid is string && data.actorUid.size() >= 1 && data.actorUid.size() <= 128 &&
+             (!('ownerUid' in data) || (data.ownerUid is string && data.ownerUid.size() <= 128)) &&
+             data.category in ['AUTH', 'ADMIN', 'UPLOAD_ERROR', 'SECURITY', 'CALL'] &&
+             data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 200 &&
+             (!('details' in data) || (data.details is string && data.details.size() <= 2000)) &&
+             isTimestampValid(data.createdAt);
+    }
+
+    // --- COLLECTION RULES ---
+
+    // 1. Five fixed membership slots (slot_1..slot_5)
+    match /memberSlots/{slotId} {
+      allow get: if isSignedIn() && isValidId(slotId) && (
+        isOwner() ||
+        isAllowlistedPhoneToken() ||
+        isAuthorizedActiveMember() ||
+        (resource != null && hasVerifiedEmailToken() && existing().assignedEmail == request.auth.token.email)
+      );
+      allow list: if isSignedIn() && isAllowedCallerKind() && (
+        isOwnerToken() ||
+        isAllowlistedPhoneToken() ||
+        request.auth.uid in existing().memberUids ||
+        (hasVerifiedEmailToken() && existing().assignedEmail == request.auth.token.email)
+      );
+      allow create: if isSignedIn() && isValidId(slotId) && isValidMemberSlot(incoming(), slotId) && (
+        isOwnerToken() ||
+        (isAllowlistedPhoneToken() && slotId == expectedSlotForPhone(request.auth.token.phone_number) && incoming().claimedUid == request.auth.uid && incoming().status == 'active')
+      );
+      allow update: if isSignedIn() && isValidId(slotId) && isValidMemberSlot(incoming(), slotId) &&
+        incoming().slotNumber == existing().slotNumber &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt && (
+          isOwner() ||
+          (
+            (
+              (isAllowlistedPhoneToken() && slotId == expectedSlotForPhone(request.auth.token.phone_number)) ||
+              (hasVerifiedEmailToken() && existing().assignedEmail == request.auth.token.email)
+            ) &&
+            existing().status == 'active' &&
+            incoming().status == existing().status &&
+            incoming().sessionEpoch == existing().sessionEpoch &&
+            incoming().claimedUid == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['claimedUid', 'memberUids', 'updatedAt'])
+          )
+        );
+      allow delete: if false; // Never delete the 5 fixed slots
+    }
+
+    // 2. Authorized members registry (strictly 1:1 with slots 1..5)
+    match /authorizedMembers/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && (
+        (request.auth.uid == uid && isAllowedCallerKind()) ||
+        isAuthorizedActiveMember() ||
+        isOwner()
+      );
+      allow list: if isSignedIn() && isAllowedCallerKind() && (
+        request.auth.uid == existing().uid ||
+        request.auth.uid in existing().memberUids ||
+        isOwnerToken() ||
+        isAllowlistedPhoneToken()
+      );
+      allow create: if isSignedIn() && isValidId(uid) && request.auth.uid == uid &&
+        isValidAuthorizedMember(incoming(), uid) &&
+        incoming().status == 'active' &&
+        (
+          (isOwnerToken() && incoming().slotId == 'slot_1' && incoming().slotNumber == 1 && incoming().role == 'owner') ||
+          (isAllowlistedPhoneToken() &&
+            incoming().slotId == expectedSlotForPhone(request.auth.token.phone_number) &&
+            incoming().slotNumber == expectedSlotNumberForPhone(request.auth.token.phone_number) &&
+            incoming().role == (incoming().slotNumber == 1 ? 'owner' : 'member') &&
+            incoming().authMethod == 'phone') ||
+          (hasVerifiedEmailToken() &&
+            exists(/databases/$(database)/documents/memberSlots/$(incoming().slotId)) &&
+            get(/databases/$(database)/documents/memberSlots/$(incoming().slotId)).data.assignedEmail == request.auth.token.email &&
+            get(/databases/$(database)/documents/memberSlots/$(incoming().slotId)).data.status == 'active' &&
+            incoming().role == 'member' &&
+            incoming().slotNumber != 1)
+        );
+      allow update: if isSignedIn() && isValidId(uid) && isValidAuthorizedMember(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().slotId == existing().slotId &&
+        incoming().slotNumber == existing().slotNumber &&
+        incoming().createdAt == existing().createdAt && (
+          (isOwner() && (incoming().slotNumber == 1 ? incoming().role == 'owner' : incoming().role == 'member')) ||
+          (request.auth.uid == uid &&
+            existing().status == 'active' &&
+            incoming().role == existing().role &&
+            incoming().status == existing().status &&
+            incoming().sessionEpoch == existing().sessionEpoch &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['publicKeyJson', 'keyFingerprint', 'memberUids', 'updatedAt']))
+        );
+      allow delete: if false;
+    }
+
+    // 3. Member profiles (scoped to OUR GANG)
+    match /users/{uid} {
+      allow get: if isSignedIn() && isValidId(uid) && ((request.auth.uid == uid && isAllowedCallerKind()) || isAuthorizedActiveMember() || isOwner());
+      allow list: if isSignedIn() && isAllowedCallerKind() && (request.auth.uid in existing().memberUids || existing().uid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(uid) && request.auth.uid == uid &&
+        isAuthorizedActiveMember() &&
+        isValidUserProfile(incoming(), uid) &&
+        incoming().role == (isOwnerToken() ? 'owner' : get(/databases/$(database)/documents/authorizedMembers/$(uid)).data.role);
+      allow update: if isSignedIn() && isValidId(uid) && isValidUserProfile(incoming(), uid) &&
+        incoming().uid == existing().uid &&
+        incoming().role == existing().role &&
+        incoming().createdAt == existing().createdAt && (
+          isOwner() ||
+          (request.auth.uid == uid && isAuthorizedActiveMember() &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'displayName', 'about', 'photoUrl', 'online', 'lastSeen',
+              'lastSeenPrivacy', 'readReceiptsEnabled', 'notificationsMuted',
+              'fcmToken', 'keyFingerprint', 'memberUids', 'updatedAt'
+            ]))
+        );
+      allow delete: if false;
+
+      // Split private PII collection (self or Owner only)
+      match /private/{docId} {
+        allow get, list: if isSignedIn() && isValidId(uid) && ((request.auth.uid == uid && isAllowedCallerKind()) || isOwner());
+        allow create: if isSignedIn() && isValidId(uid) && isValidId(docId) && request.auth.uid == uid &&
+          isAuthorizedActiveMember() && isValidUserPrivateInfo(incoming(), uid);
+        allow update: if isSignedIn() && isValidId(uid) && isValidId(docId) && request.auth.uid == uid &&
+          isAuthorizedActiveMember() && isValidUserPrivateInfo(incoming(), uid) &&
+          incoming().uid == existing().uid && incoming().createdAt == existing().createdAt &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['phoneMasked', 'email', 'encryptedKeyBackup', 'updatedAt']);
+        allow delete: if false;
+      }
+    }
+
+    // 4. Single permanent OUR GANG group document ONLY
+    match /groups/{groupId} {
+      allow get: if isSignedIn() && isOurGangGroup(groupId) && (isAuthorizedActiveMember() || isOwner());
+      allow list: if isSignedIn() && isAllowedCallerKind() && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn() && isOurGangGroup(groupId) && isOwner() &&
+        isValidGroup(incoming()) && incoming().ownerUid == request.auth.uid;
+      allow update: if isSignedIn() && isOurGangGroup(groupId) && isValidGroup(incoming()) &&
+        incoming().ownerUid == existing().ownerUid &&
+        incoming().createdAt == existing().createdAt && (
+          isOwner() ||
+          (isAuthorizedActiveMember() && isActiveInGroup() &&
+            incoming().name == existing().name &&
+            incoming().photoUrl == existing().photoUrl &&
+            incoming().announcement == existing().announcement &&
+            incoming().maxUploadBytes == existing().maxUploadBytes &&
+            incoming().maintenanceMode == existing().maintenanceMode &&
+            incoming().suspendedUids == existing().suspendedUids &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'memberUids', 'typingUids', 'encryptedGroupKeys', 'keyEpoch',
+              'lastMessagePreview', 'lastMessageSender', 'lastMessageAt', 'updatedAt'
+            ]))
+        );
+      allow delete: if false; // OUR GANG is permanent
+    }
+
+    // 5. Messages (strictly inside OUR GANG)
+    match /messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId) && isAuthorizedActiveMember() &&
+        request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && isAllowedCallerKind() && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn() && isValidId(messageId) && isAuthorizedActiveMember() && isActiveInGroup() &&
+        isValidMessage(incoming()) &&
+        incoming().senderId == request.auth.uid &&
+        incoming().deletedForEveryone == false &&
+        incoming().edited == false &&
+        incoming().memberUids == get(/databases/$(database)/documents/groups/our_gang).data.memberUids;
+      allow update: if isSignedIn() && isValidId(messageId) && isAuthorizedActiveMember() &&
+        request.auth.uid in existing().memberUids &&
+        isValidMessage(incoming()) &&
+        incoming().groupId == existing().groupId &&
+        incoming().senderId == existing().senderId &&
+        incoming().createdAt == existing().createdAt && (
+          // Owner can moderate / delete any inappropriate message
+          (isOwner() && incoming().diff(existing()).affectedKeys().hasOnly([
+            'deletedForEveryone', 'ciphertext', 'reactions', 'deletedForUids',
+            'deliveredToUids', 'readByUids', 'memberUids', 'updatedAt'
+          ])) ||
+          // Sender can edit their own message or delete for everyone
+          (existing().senderId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'ciphertext', 'edited', 'deletedForEveryone', 'reactions',
+              'deletedForUids', 'deliveredToUids', 'readByUids', 'memberUids', 'updatedAt'
+            ])) ||
+          // Other members can only react, delete for self, or mark delivered/read
+          (incoming().diff(existing()).affectedKeys().hasOnly([
+            'reactions', 'deletedForUids', 'deliveredToUids', 'readByUids', 'updatedAt'
+          ]))
+        );
+      allow delete: if isSignedIn() && isValidId(messageId) && isOwner();
+    }
+
+    // 6. Large Attachments metadata
+    match /attachments/{attachmentId} {
+      allow get: if isSignedIn() && isValidId(attachmentId) && isAuthorizedActiveMember() &&
+        request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && isAllowedCallerKind() && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn() && isValidId(attachmentId) && isAuthorizedActiveMember() && isActiveInGroup() &&
+        isValidAttachment(incoming()) &&
+        incoming().uploaderId == request.auth.uid &&
+        incoming().sizeBytes <= get(/databases/$(database)/documents/groups/our_gang).data.maxUploadBytes;
+      allow update: if isSignedIn() && isValidId(attachmentId) && isAuthorizedActiveMember() &&
+        isValidAttachment(incoming()) &&
+        incoming().groupId == existing().groupId &&
+        incoming().uploaderId == existing().uploaderId &&
+        incoming().createdAt == existing().createdAt && (
+          isOwner() ||
+          (existing().uploaderId == request.auth.uid &&
+            incoming().diff(existing()).affectedKeys().hasOnly([
+              'uploadStatus', 'downloadUrl', 'failureReason', 'sha256', 'memberUids', 'updatedAt'
+            ]))
+        );
+      allow delete: if isSignedIn() && isValidId(attachmentId) && (isOwner() || existing().uploaderId == request.auth.uid);
+    }
+
+    // 7. WebRTC Call Signaling & Call History
+    match /calls/{callId} {
+      allow get: if isSignedIn() && isValidId(callId) && isAuthorizedActiveMember() &&
+        request.auth.uid in existing().memberUids;
+      allow list: if isSignedIn() && isAllowedCallerKind() && request.auth.uid in existing().memberUids;
+      allow create: if isSignedIn() && isValidId(callId) && isAuthorizedActiveMember() && isActiveInGroup() &&
+        isValidCallSession(incoming()) &&
+        incoming().callerId == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(callId) && isAuthorizedActiveMember() &&
+        request.auth.uid in existing().memberUids &&
+        isValidCallSession(incoming()) &&
+        incoming().groupId == existing().groupId &&
+        incoming().callerId == existing().callerId &&
+        incoming().createdAt == existing().createdAt &&
+        !(existing().status in ['ENDED', 'MISSED', 'DECLINED']) &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'activeParticipantUids', 'sdpOffer', 'sdpAnswer', 'durationSec', 'updatedAt'
+        ]);
+      allow delete: if isSignedIn() && isValidId(callId) && isOwner();
+
+      match /iceCandidates/{candidateId} {
+        allow get: if isSignedIn() && isValidId(callId) && isValidId(candidateId) &&
+          isAuthorizedActiveMember() && request.auth.uid in existing().memberUids;
+        allow list: if isSignedIn() && isAllowedCallerKind() && request.auth.uid in existing().memberUids;
+        allow create: if isSignedIn() && isValidId(callId) && isValidId(candidateId) &&
+          isAuthorizedActiveMember() && isValidIceCandidate(incoming()) &&
+          incoming().senderId == request.auth.uid;
+        allow update, delete: if false;
+      }
+    }
+
+    // 8. Targeted Notifications
+    match /notifications/{notificationId} {
+      allow get: if isSignedIn() && isValidId(notificationId) && isAuthorizedActiveMember() &&
+        (existing().recipientUid == request.auth.uid || isOwner());
+      allow list: if isSignedIn() && isAllowedCallerKind() && existing().recipientUid == request.auth.uid;
+      allow create: if isSignedIn() && isValidId(notificationId) && isAuthorizedActiveMember() &&
+        isValidNotification(incoming()) &&
+        incoming().senderId == request.auth.uid;
+      allow update: if isSignedIn() && isValidId(notificationId) &&
+        existing().recipientUid == request.auth.uid &&
+        isValidNotification(incoming()) &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['read']);
+      allow delete: if isSignedIn() && isValidId(notificationId) &&
+        (existing().recipientUid == request.auth.uid || isOwner());
+    }
+
+    // 9. Owner Administrative Settings
+    match /ownerSettings/{settingId} {
+      allow get: if isSignedIn() && settingId == 'config' && (isAuthorizedActiveMember() || isOwner());
+      allow list: if isSignedIn() && isOwnerToken();
+      allow create, update: if isSignedIn() && settingId == 'config' && isOwner() && isValidOwnerSettings(incoming());
+      allow delete: if false;
+    }
+
+    // 10. Append-only Audit & Error Logs (Owner read-only)
+    match /auditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && isOwner();
+      allow list: if isSignedIn() && (isOwnerToken() || existing().ownerUid == request.auth.uid);
+      allow create: if isSignedIn() && isValidId(logId) && (isAuthorizedActiveMember() || isOwner()) &&
+        isValidAuditLog(incoming()) && incoming().actorUid == request.auth.uid;
+      allow update, delete: if false;
+    }
+  }
+}

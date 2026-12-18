@@ -1,0 +1,6 @@
+{
+  "name": "BUDDIES",
+  "description": "Private five-member messaging, media sharing, and calling platform for OUR GANG.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

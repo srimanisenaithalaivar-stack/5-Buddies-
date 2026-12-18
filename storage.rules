@@ -1,0 +1,78 @@
+rules_version = '2';
+service firebase.storage {
+  match /b/{bucket}/o {
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isAllowlistedPhone() {
+      return isSignedIn() &&
+             request.auth.token.phone_number is string &&
+             request.auth.token.phone_number in [
+               '+919867890135',
+               '+918082017842',
+               '+917977942002',
+               '+919321013301',
+               '+919423577601'
+             ];
+    }
+
+    function isOwner() {
+      return isSignedIn() && (
+        request.auth.token.phone_number == '+919867890135' ||
+        (request.auth.token.email == 'pillai.raja@gmail.com' && request.auth.token.email_verified == true)
+      );
+    }
+
+    function isAuthorizedStorageMember() {
+      return isSignedIn() && (
+        isOwner() ||
+        isAllowlistedPhone() ||
+        request.auth.token.email_verified == true
+      );
+    }
+
+    // Group avatar — owner write only, authorized members read
+    match /groups/our_gang/avatar/{fileName} {
+      allow read: if isAuthorizedStorageMember();
+      allow write: if isOwner() &&
+                      request.resource.size <= 10 * 1024 * 1024 &&
+                      request.resource.contentType.matches('image/.*');
+      allow delete: if isOwner();
+    }
+
+    // User profile photos — owner or self write, authorized members read
+    match /users/{uid}/avatar/{fileName} {
+      allow read: if isAuthorizedStorageMember();
+      allow write: if isAuthorizedStorageMember() &&
+                      (request.auth.uid == uid || isOwner()) &&
+                      request.resource.size <= 10 * 1024 * 1024 &&
+                      request.resource.contentType.matches('image/.*');
+      allow delete: if isAuthorizedStorageMember() && (request.auth.uid == uid || isOwner());
+    }
+
+    // OUR GANG encrypted/binary attachments (up to 2 GB default / 5 GB hard ceiling)
+    match /groups/our_gang/attachments/{uploaderUid}/{attachmentId}/{fileName} {
+      allow read: if isAuthorizedStorageMember();
+      allow write: if isAuthorizedStorageMember() &&
+                      request.auth.uid == uploaderUid &&
+                      request.resource.size <= 5 * 1024 * 1024 * 1024 &&
+                      (
+                        request.resource.contentType.matches('image/.*') ||
+                        request.resource.contentType.matches('video/.*') ||
+                        request.resource.contentType.matches('audio/.*') ||
+                        request.resource.contentType == 'application/pdf' ||
+                        request.resource.contentType == 'application/zip' ||
+                        request.resource.contentType == 'application/octet-stream' ||
+                        request.resource.contentType.matches('application/.*') ||
+                        request.resource.contentType.matches('text/.*')
+                      );
+      allow delete: if isAuthorizedStorageMember() && (request.auth.uid == uploaderUid || isOwner());
+    }
+
+    // Deny everything else
+    match /{allPaths=**} {
+      allow read, write: if false;
+    }
+  }
+}
