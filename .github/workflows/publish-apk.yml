@@ -8,6 +8,7 @@ on:
     paths:
       - apk-distribution/app-debug.apk
       - apk-distribution/app-debug.apk.sha256
+      - apk-distribution/parts/app-debug.apk.part-*
   workflow_dispatch:
 
 permissions:
@@ -20,7 +21,7 @@ jobs:
       - name: Check out repository
         uses: actions/checkout@v4
 
-      - name: Validate APK and SHA-256 checksum
+      - name: Reassemble (if chunked) and validate APK and SHA-256 checksum
         id: validate
         shell: bash
         run: |
@@ -29,8 +30,13 @@ jobs:
           SHA_PATH="apk-distribution/app-debug.apk.sha256"
 
           if [ ! -f "$APK_PATH" ] || [ ! -s "$APK_PATH" ]; then
-            echo "::error::Missing or empty APK at $APK_PATH. AI Studio web GitHub Sync can skip large APK binaries (~73 MB). Export the ZIP or download apk-distribution/app-debug.apk and push it via Git or attach it to a GitHub Release."
-            exit 1
+            if compgen -G "apk-distribution/parts/app-debug.apk.part-*" > /dev/null; then
+              echo "Reassembling pre-built app-debug.apk from synced distribution parts..."
+              LC_ALL=C cat apk-distribution/parts/app-debug.apk.part-* > "$APK_PATH"
+            else
+              echo "::error::Missing or empty APK at $APK_PATH and no distribution parts found."
+              exit 1
+            fi
           fi
 
           if [ ! -f "$SHA_PATH" ] || [ ! -s "$SHA_PATH" ]; then
