@@ -196,6 +196,14 @@ fun ChatScreen(
         ActivityResultContracts.OpenDocument()
     ) { uri ->
         if (uri != null) {
+            try {
+                context.contentResolver.takePersistableUriPermission(
+                    uri,
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            } catch (_: SecurityException) {
+                // Some providers do not support persistable URI grants; single-pass staging still reads immediately.
+            }
             pendingCaptionUri = uri
             captionInput = ""
         }
@@ -424,12 +432,7 @@ fun ChatScreen(
                                     item = item,
                                     onLongPress = { selectedActionMessage = item },
                                     onAttachmentClick = {
-                                        if (item.localFilePath != null && File(item.localFilePath).exists()) {
-                                            onOpenMediaViewer(item)
-                                        } else {
-                                            onDownloadAttachment(item.raw)
-                                            onOpenMediaViewer(item)
-                                        }
+                                        onOpenMediaViewer(item)
                                     }
                                 )
                             }

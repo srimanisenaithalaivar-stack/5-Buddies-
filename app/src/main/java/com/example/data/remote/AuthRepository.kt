@@ -22,7 +22,12 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential.Companion.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL
 import com.google.firebase.FirebaseException
+import com.google.firebase.FirebaseNetworkException
+import com.google.firebase.FirebaseTooManyRequestsException
 import com.google.firebase.auth.FirebaseAuth
+import com.google.firebase.auth.FirebaseAuthException
+import com.google.firebase.auth.FirebaseAuthInvalidCredentialsException
+import com.google.firebase.auth.FirebaseAuthMissingActivityForRecaptchaException
 import com.google.firebase.auth.FirebaseUser
 import com.google.firebase.auth.GoogleAuthProvider
 import com.google.firebase.auth.PhoneAuthCredential
@@ -81,6 +86,118 @@ class AuthRepository(
 ) {
     companion object {
         private const val TAG = "AuthRepository"
+        private val E164_REGEX = Regex("^\\+[1-9][0-9]{7,14}$")
+
+        /**
+         * Validates and normalizes a phone number into strict E.164 format (+[country][number]).
+         * Strips spaces/dashes/parentheses and optional leading trunk zero on national input.
+         */
+        fun validateAndNormalizeE164(countryCode: String, rawNumber: String): Result<String> {
+            val trimmedInput = rawNumber.trim()
+            val candidate = if (trimmedInput.startsWith("+")) {
+                "+" + trimmedInput.drop(1).filter { it.isDigit() }
+            } else {
+                val ccDigits = countryCode.filter { it.isDigit() }
+                if (ccDigits.isEmpty()) {
+                    return Result.failure(IllegalArgumentException("Enter a valid country code (e.g., +91)."))
+                }
+                val nationalDigits = trimmedInput.filter { it.isDigit() }.trimStart('0')
+                if (ccDigits == "91" && nationalDigits.length != 10) {
+                    return Result.failure(IllegalArgumentException("Enter a valid 10-digit Indian mobile number."))
+                }
+                "+$ccDigits$nationalDigits"
+            }
+
+            return if (E164_REGEX.matches(candidate)) {
+                Result.success(candidate)
+            } else {
+                Result.failure(
+                    IllegalArgumentException("Enter a valid mobile number in international format (e.g., +919876543210).")
+                )
+            }
+        }
+
+        /**
+         * Maps Firebase Phone Authentication exceptions to clear, distinct, user-friendly messages.
+         */
+        fun mapPhoneAuthError(error: Throwable): String {
+            val code = (error as? FirebaseAuthException)?.errorCode?.uppercase().orEmpty()
+            val msg = error.message.orEmpty()
+            val combined = "$code $msg"
+
+            return when {
+                combined.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) ||
+                    combined.contains("provider is disabled", ignoreCase = true) ||
+                    combined.contains("not enabled", ignoreCase = true) ->
+                    "Phone OTP sign-in is disabled in Firebase Console. Enable the Phone provider under Authentication > Sign-in method."
+
+                error is FirebaseTooManyRequestsException ||
+                    combined.contains("TOO_MANY_ATTEMPTS", ignoreCase = true) ||
+                    combined.contains("QUOTA_EXCEEDED", ignoreCase = true) ->
+                    "SMS quota exceeded or too many OTP attempts. Please wait a few minutes before trying again."
+
+                error is FirebaseAuthMissingActivityForRecaptchaException ||
+                    combined.contains("CAPTCHA_CHECK_FAILED", ignoreCase = true) ||
+                    combined.contains("APP_NOT_AUTHORIZED", ignoreCase = true) ||
+                    combined.contains("MISSING_CLIENT_IDENTIFIER", ignoreCase = true) ||
+                    combined.contains("PLAY_INTEGRITY", ignoreCase = true) ||
+                    combined.contains("SAFETY_NET", ignoreCase = true) ->
+                    "App verification failed for Phone Auth. Confirm Play Integrity/reCAPTCHA and your SHA-1 & SHA-256 fingerprints in Firebase Console."
+
+                code == "ERROR_INVALID_PHONE_NUMBER" ||
+                    combined.contains("INVALID_PHONE_NUMBER", ignoreCase = true) ||
+                    (error is FirebaseAuthInvalidCredentialsException && !combined.contains("CODE", ignoreCase = true)) ->
+                    "Invalid phone number format. Please include the country code (e.g., +919876543210)."
+
+                error is FirebaseNetworkException ||
+                    combined.contains("network", ignoreCase = true) ||
+                    combined.contains("timeout", ignoreCase = true) ->
+                    "Network error while contacting authentication servers. Check your internet connection and try again."
+
+                combined.contains("SMS_UNAVAILABLE", ignoreCase = true) ||
+                    combined.contains("DELIVERY", ignoreCase = true) ||
+                    combined.contains("SMS", ignoreCase = true) ->
+                    "SMS delivery failed. Check your mobile signal, SMS blocking settings, and Firebase SMS region policy."
+
+                else -> error.localizedMessage?.takeIf { it.isNotBlank() } ?: "Phone verification failed. Please try again."
+            }
+        }
+
+        /**
+         * Maps OTP verification errors to distinct, actionable messages.
+         */
+        fun mapOtpVerifyError(error: Throwable): String {
+            val code = (error as? FirebaseAuthException)?.errorCode?.uppercase().orEmpty()
+            val msg = error.message.orEmpty()
+            val combined = "$code $msg"
+
+            return when {
+                code == "ERROR_SESSION_EXPIRED" ||
+                    combined.contains("SESSION_EXPIRED", ignoreCase = true) ||
+                    combined.contains("expired", ignoreCase = true) ->
+                    "This OTP has expired. Tap Resend OTP to receive a new verification code."
+
+                code == "ERROR_INVALID_VERIFICATION_CODE" ||
+                    combined.contains("INVALID_VERIFICATION_CODE", ignoreCase = true) ||
+                    error is FirebaseAuthInvalidCredentialsException ->
+                    "Incorrect OTP code. Please check the 6-digit code in your SMS and try again."
+
+                error is FirebaseTooManyRequestsException ||
+                    combined.contains("TOO_MANY_ATTEMPTS", ignoreCase = true) ->
+                    "Too many incorrect attempts. Please wait a few minutes and request a new OTP."
+
+                error is FirebaseNetworkException ||
+                    combined.contains("network", ignoreCase = true) ||
+                    combined.contains("timeout", ignoreCase = true) ->
+                    "Network error while verifying OTP. Check your internet connection and try again."
+
+                code == "ERROR_USER_DISABLED" ||
+                    combined.contains("USER_DISABLED", ignoreCase = true) ->
+                    "This account has been disabled. Contact the OUR GANG Owner."
+
+                else -> error.localizedMessage?.takeIf { it.isNotBlank() } ?: "OTP verification failed. Please try again."
+            }
+        }
     }
 
     fun authStateFlow(): Flow<FirebaseUser?> = callbackFlow {
@@ -200,21 +317,14 @@ class AuthRepository(
                     } catch (e: CancellationException) {
                         throw e
                     } catch (e: Exception) {
-                        onEvent(OtpVerificationEvent.Failed(e.localizedMessage ?: "Auto verification failed"))
+                        onEvent(OtpVerificationEvent.Failed(mapOtpVerifyError(e)))
                     }
                 }
             }
 
             override fun onVerificationFailed(e: FirebaseException) {
-                Log.w(TAG, "Phone verification failed: ${e.message}")
-                val friendly = when {
-                    e.message?.contains("SMS", ignoreCase = true) == true ||
-                    e.message?.contains("provider", ignoreCase = true) == true ||
-                    e.message?.contains("OPERATION_NOT_ALLOWED", ignoreCase = true) == true ->
-                        "Phone OTP provider must be enabled in Firebase Console, or sign in with Google."
-                    else -> e.localizedMessage ?: "OTP verification failed"
-                }
-                onEvent(OtpVerificationEvent.Failed(friendly))
+                Log.w(TAG, "Phone verification failed [${(e as? FirebaseAuthException)?.errorCode}]: ${e.message}")
+                onEvent(OtpVerificationEvent.Failed(mapPhoneAuthError(e)))
             }
 
             override fun onCodeSent(
@@ -233,7 +343,12 @@ class AuthRepository(
         if (resendToken != null) {
             builder.setForceResendingToken(resendToken)
         }
-        PhoneAuthProvider.verifyPhoneNumber(builder.build())
+        try {
+            PhoneAuthProvider.verifyPhoneNumber(builder.build())
+        } catch (e: Exception) {
+            Log.w(TAG, "PhoneAuthProvider.verifyPhoneNumber threw: ${e.message}")
+            onEvent(OtpVerificationEvent.Failed(mapPhoneAuthError(e)))
+        }
     }
 
     suspend fun verifyOtpCode(verificationId: String, smsCode: String): Result<Unit> = try {
@@ -243,8 +358,8 @@ class AuthRepository(
     } catch (e: CancellationException) {
         throw e
     } catch (e: Exception) {
-        Log.w(TAG, "OTP code sign-in failed", e)
-        Result.failure(e)
+        Log.w(TAG, "OTP code sign-in failed [${(e as? FirebaseAuthException)?.errorCode}]", e)
+        Result.failure(IllegalStateException(mapOtpVerifyError(e), e))
     }
 
     /**

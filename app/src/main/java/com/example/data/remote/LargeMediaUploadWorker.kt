@@ -12,13 +12,13 @@ import androidx.work.CoroutineWorker
 import androidx.work.ForegroundInfo
 import androidx.work.WorkerParameters
 import com.example.R
+import com.example.data.local.LocalMediaEntity
 import com.example.di.AppContainerProvider
 import com.example.model.BuddiesConstants
 import com.example.model.UploadStatus
-import com.google.firebase.auth.FirebaseAuth
 import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
-import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
 import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.tasks.await
@@ -43,6 +43,7 @@ class LargeMediaUploadWorker(
         const val KEY_SENDER_PHOTO = "sender_photo"
         const val KEY_DURATION_MS = "duration_ms"
         const val KEY_EPOCH = "epoch"
+        const val KEY_CLEANUP_TEMP = "cleanup_temp"
         const val KEY_MEMBER_UIDS = "member_uids"
         private const val CHANNEL_ID = "buddies_transfers"
         private const val TAG = "LargeMediaUploadWorker"
@@ -62,16 +63,38 @@ class LargeMediaUploadWorker(
         val senderPhoto = inputData.getString(KEY_SENDER_PHOTO) ?: ""
         val durationMs = inputData.getLong(KEY_DURATION_MS, 0L)
         val epoch = inputData.getLong(KEY_EPOCH, 1L)
+        val cleanupTemp = inputData.getBoolean(KEY_CLEANUP_TEMP, true)
         val memberUids = inputData.getStringArray(KEY_MEMBER_UIDS)?.toList().orEmpty()
 
         val container = AppContainerProvider.get(applicationContext)
         val db = container.firestore
         val storage = container.storage
-        val uid = FirebaseAuth.getInstance().currentUser?.uid ?: return Result.failure()
+        val uid = container.auth.currentUser?.uid ?: run {
+            markFailed(
+                db = db,
+                attachmentId = attachmentId,
+                reason = "You are not signed in. Please sign in and try again.",
+                fileName = fileName,
+                sizeBytes = sizeBytes,
+                localFile = File(localPath),
+                cleanupTemp = cleanupTemp,
+                container = container
+            )
+            return Result.failure()
+        }
 
         val localFile = File(localPath)
-        if (!localFile.exists()) {
-            markFailed(db, attachmentId, "Local staged file missing", fileName, sizeBytes, container)
+        if (!localFile.exists() || !localFile.canRead()) {
+            markFailed(
+                db = db,
+                attachmentId = attachmentId,
+                reason = "Staged file is missing or unreadable. Please select the file and try again.",
+                fileName = fileName,
+                sizeBytes = sizeBytes,
+                localFile = localFile,
+                cleanupTemp = cleanupTemp,
+                container = container
+            )
             return Result.failure()
         }
 
@@ -79,45 +102,60 @@ class LargeMediaUploadWorker(
             setForeground(createForegroundInfo(attachmentId.hashCode(), fileName, 0))
         } catch (_: Exception) { }
 
+        val prefs = applicationContext.getSharedPreferences("buddies_upload_sessions", Context.MODE_PRIVATE)
+        val metadata = StorageMetadata.Builder()
+            .setContentType(mimeType)
+            .setCustomMetadata("sha256", sha256)
+            .setCustomMetadata("groupId", BuddiesConstants.GROUP_ID)
+            .build()
+
+        val ref = storage.reference.child(storagePath)
+
         return try {
-            val prefs = applicationContext.getSharedPreferences("buddies_upload_sessions", Context.MODE_PRIVATE)
             val savedSessionStr = prefs.getString(attachmentId, null)
             val resumeUri = savedSessionStr?.let { Uri.parse(it) }
 
-            val metadata = StorageMetadata.Builder()
-                .setContentType(mimeType)
-                .setCustomMetadata("sha256", sha256)
-                .setCustomMetadata("groupId", BuddiesConstants.GROUP_ID)
-                .build()
-
-            val ref = storage.reference.child(storagePath)
-            val uploadTask = if (resumeUri != null) {
-                ref.putFile(Uri.fromFile(localFile), metadata, resumeUri)
-            } else {
-                ref.putFile(Uri.fromFile(localFile), metadata)
-            }
-
-            uploadTask.addOnProgressListener { snap ->
-                val sessionUri = snap.uploadSessionUri
-                if (sessionUri != null) {
-                    prefs.edit().putString(attachmentId, sessionUri.toString()).apply()
+            suspend fun runUpload(sessionUriToResume: Uri?) {
+                val uploadTask = if (sessionUriToResume != null) {
+                    ref.putFile(Uri.fromFile(localFile), metadata, sessionUriToResume)
+                } else {
+                    ref.putFile(Uri.fromFile(localFile), metadata)
                 }
-                val total = snap.totalByteCount.coerceAtLeast(sizeBytes).coerceAtLeast(1L)
-                val pct = ((snap.bytesTransferred * 100L) / total).toInt().coerceIn(0, 100)
-                container.mediaTransferRepository.updateTransferProgress(
-                    ActiveTransferState(
-                        id = attachmentId,
-                        fileName = fileName,
-                        isUpload = true,
-                        progressPercent = pct,
-                        bytesTransferred = snap.bytesTransferred,
-                        totalBytes = total,
-                        status = "RUNNING"
+                uploadTask.addOnProgressListener { snap ->
+                    val newSessionUri = snap.uploadSessionUri
+                    if (newSessionUri != null) {
+                        prefs.edit().putString(attachmentId, newSessionUri.toString()).apply()
+                    }
+                    val total = snap.totalByteCount.coerceAtLeast(sizeBytes).coerceAtLeast(1L)
+                    val pct = ((snap.bytesTransferred * 100L) / total).toInt().coerceIn(0, 100)
+                    container.mediaTransferRepository.updateTransferProgress(
+                        ActiveTransferState(
+                            id = attachmentId,
+                            fileName = fileName,
+                            isUpload = true,
+                            progressPercent = pct,
+                            bytesTransferred = snap.bytesTransferred,
+                            totalBytes = total,
+                            status = "RUNNING"
+                        )
                     )
-                )
+                }
+                uploadTask.await()
             }
 
-            uploadTask.await()
+            try {
+                runUpload(resumeUri)
+            } catch (e: StorageException) {
+                // If an old resumable upload session expired on the server, clear it and try once fresh.
+                if (resumeUri != null && e.errorCode == StorageException.ERROR_OBJECT_NOT_FOUND) {
+                    Log.w(TAG, "Stale upload session expired for $attachmentId; restarting fresh upload")
+                    prefs.edit().remove(attachmentId).apply()
+                    runUpload(null)
+                } else {
+                    throw e
+                }
+            }
+
             prefs.edit().remove(attachmentId).apply()
 
             val downloadUrl = ref.downloadUrl.await().toString()
@@ -129,7 +167,7 @@ class LargeMediaUploadWorker(
                 )
             ).await()
 
-            // Create the encrypted message pointing to this attachment
+            // Create the encrypted message pointing to this completed attachment
             val textToEncrypt = caption.ifBlank { fileName }
             val ciphertext = if (container.cryptoManager.hasEpochKey(epoch)) {
                 container.cryptoManager.encryptText(textToEncrypt, epoch, BuddiesConstants.GROUP_ID)
@@ -173,6 +211,25 @@ class LargeMediaUploadWorker(
                 )
             ).await()
 
+            // Promote staged upload copy into app-managed permanent media storage & index in Room
+            val permanentFile = if (cleanupTemp) {
+                container.localStorageManager.moveToPermanentMedia(localFile, attachmentId, messageType, fileName)
+            } else {
+                localFile
+            }
+            container.roomDb.localMediaDao().upsert(
+                LocalMediaEntity(
+                    attachmentId = attachmentId,
+                    messageId = msgRef.id,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    category = messageType,
+                    sizeBytes = permanentFile.length().coerceAtLeast(sizeBytes),
+                    localPath = permanentFile.absolutePath,
+                    sha256 = sha256
+                )
+            )
+
             container.mediaTransferRepository.updateTransferProgress(
                 ActiveTransferState(
                     id = attachmentId,
@@ -189,7 +246,7 @@ class LargeMediaUploadWorker(
             throw e
         } catch (e: Exception) {
             Log.e(TAG, "Resumable upload interrupted/failed for $attachmentId", e)
-            val errMsg = e.localizedMessage ?: "Upload failed"
+            val errMsg = MediaTransferRepository.mapStorageError(e, isUpload = true)
             if (runAttemptCount < 3 && isTransientNetworkError(e)) {
                 container.mediaTransferRepository.updateTransferProgress(
                     ActiveTransferState(
@@ -205,7 +262,8 @@ class LargeMediaUploadWorker(
                 )
                 Result.retry()
             } else {
-                markFailed(db, attachmentId, errMsg, fileName, sizeBytes, container)
+                prefs.edit().remove(attachmentId).apply()
+                markFailed(db, attachmentId, errMsg, fileName, sizeBytes, localFile, cleanupTemp, container)
                 container.groupAndAdminRepository.logAudit("UPLOAD_ERROR", "Upload failed: $fileName", errMsg)
                 Result.failure()
             }
@@ -213,10 +271,14 @@ class LargeMediaUploadWorker(
     }
 
     private fun isTransientNetworkError(e: Exception): Boolean {
-        val msg = e.message ?: ""
+        if (e is StorageException && e.errorCode == StorageException.ERROR_RETRY_LIMIT_EXCEEDED) {
+            return true
+        }
+        val msg = e.message.orEmpty()
         return msg.contains("network", ignoreCase = true) ||
             msg.contains("timeout", ignoreCase = true) ||
-            msg.contains("connection", ignoreCase = true)
+            msg.contains("connection", ignoreCase = true) ||
+            msg.contains("unavailable", ignoreCase = true)
     }
 
     private suspend fun markFailed(
@@ -225,16 +287,20 @@ class LargeMediaUploadWorker(
         reason: String,
         fileName: String,
         sizeBytes: Long,
+        localFile: File,
+        cleanupTemp: Boolean,
         container: com.example.di.AppContainer
     ) {
+        if (cleanupTemp) {
+            container.localStorageManager.safeDeleteStagingFile(localFile)
+        }
+        // Remove incomplete UPLOADING metadata so stale unbacked attachment records never linger
         try {
-            db.collection("attachments").document(attachmentId).update(
-                mapOf(
-                    "uploadStatus" to UploadStatus.FAILED.name,
-                    "failureReason" to reason.take(500),
-                    "updatedAt" to FieldValue.serverTimestamp()
-                )
-            ).await()
+            val docRef = db.collection("attachments").document(attachmentId)
+            val snap = docRef.get().await()
+            if (snap.exists() && snap.getString("uploadStatus") != UploadStatus.COMPLETED.name) {
+                docRef.delete().await()
+            }
         } catch (_: Exception) { }
         container.mediaTransferRepository.updateTransferProgress(
             ActiveTransferState(

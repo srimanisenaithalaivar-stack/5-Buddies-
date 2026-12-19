@@ -27,8 +27,7 @@ service firebase.storage {
     function isAuthorizedStorageMember() {
       return isSignedIn() && (
         isOwner() ||
-        isAllowlistedPhone() ||
-        request.auth.token.email_verified == true
+        isAllowlistedPhone()
       );
     }
 

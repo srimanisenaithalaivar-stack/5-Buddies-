@@ -27,21 +27,25 @@ import com.google.firebase.firestore.FieldValue
 import com.google.firebase.firestore.FirebaseFirestore
 import com.google.firebase.firestore.snapshots
 import com.google.firebase.storage.FirebaseStorage
+import com.google.firebase.storage.StorageException
 import com.google.firebase.storage.StorageMetadata
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.tasks.await
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileOutputStream
 import java.security.MessageDigest
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 
 data class ActiveTransferState(
     val id: String,
@@ -66,9 +70,61 @@ class MediaTransferRepository(
 ) {
     private val _activeTransfers = MutableStateFlow<Map<String, ActiveTransferState>>(emptyMap())
     val activeTransfers = _activeTransfers.asStateFlow()
+    private val inFlightDownloads = ConcurrentHashMap.newKeySet<String>()
+    private val cleanupScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
     companion object {
         private const val TAG = "MediaTransferRepo"
+
+        /**
+         * Translates Firebase Storage and I/O failures into clear, distinct messages.
+         */
+        fun mapStorageError(error: Throwable, isUpload: Boolean): String {
+            val storageEx = error as? StorageException
+            val code = storageEx?.errorCode
+            val msg = error.message.orEmpty()
+
+            return when {
+                code == StorageException.ERROR_BUCKET_NOT_FOUND ||
+                    code == StorageException.ERROR_PROJECT_NOT_FOUND ||
+                    msg.contains("bucket", ignoreCase = true) ||
+                    msg.contains("404", ignoreCase = true) && msg.contains("Not Found", ignoreCase = true) ->
+                    "Firebase Storage is not enabled or its bucket was not found. Enable Storage in Firebase Console and deploy storage.rules."
+
+                code == StorageException.ERROR_OBJECT_NOT_FOUND ||
+                    msg.contains("does not exist at location", ignoreCase = true) ->
+                    if (isUpload) {
+                        "Storage location was not found. Confirm Firebase Storage is enabled in Firebase Console and deploy storage.rules."
+                    } else {
+                        "This file no longer exists in cloud storage (it may have been deleted or Storage is not enabled)."
+                    }
+
+                code == StorageException.ERROR_NOT_AUTHENTICATED ->
+                    "You are not signed in. Please sign in again and retry."
+
+                code == StorageException.ERROR_NOT_AUTHORIZED ||
+                    msg.contains("permission", ignoreCase = true) ->
+                    "Access denied by Firebase Storage security rules. Confirm your OUR GANG membership and deployed storage.rules."
+
+                code == StorageException.ERROR_QUOTA_EXCEEDED ->
+                    "Firebase Storage quota exceeded. Ask the Owner to review Storage usage in Firebase Console."
+
+                code == StorageException.ERROR_RETRY_LIMIT_EXCEEDED ||
+                    msg.contains("network", ignoreCase = true) ||
+                    msg.contains("timeout", ignoreCase = true) ||
+                    msg.contains("connection", ignoreCase = true) ->
+                    "Network connection interrupted during transfer. Please check your internet and retry."
+
+                code == StorageException.ERROR_INVALID_CHECKSUM ->
+                    "File integrity checksum mismatch. Please retry the transfer."
+
+                code == StorageException.ERROR_CANCELED ->
+                    "Transfer was cancelled."
+
+                else -> error.localizedMessage?.takeIf { it.isNotBlank() }
+                    ?: if (isUpload) "Upload failed. Please try again." else "Download failed. Please try again."
+            }
+        }
     }
 
     private fun requireUserId(): String =
@@ -127,30 +183,25 @@ class MediaTransferRepository(
         forceType: MessageType? = null,
         durationMs: Long = 0L
     ): Result<String> = withContext(Dispatchers.IO) {
+        val attachmentId = "att_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
+        var stagedFile: File? = null
         try {
             val uid = requireUserId()
-            val inspected = localStorageManager.inspectUriStreaming(sourceUri)
-
-            // 1. Validate against Owner-configured attachment limit (default 2 GB)
             val maxAllowed = group.maxUploadBytes.coerceAtLeast(1_048_576L)
-            if (inspected.sizeBytes > maxAllowed) {
-                val maxMb = maxAllowed / (1024 * 1024)
-                return@withContext Result.failure(
-                    IllegalArgumentException("File exceeds the group limit of $maxMb MB set by the Owner.")
-                )
-            }
 
-            // 2. Check available phone storage before staging
-            val avail = localStorageManager.availableInternalBytes()
-            if (avail < inspected.sizeBytes + 50L * 1024L * 1024L) {
-                return@withContext Result.failure(
-                    IllegalStateException("Insufficient phone storage to prepare this transfer.")
-                )
-            }
+            // 1. Single-pass metadata query + streaming copy into app staging cache + SHA-256 + size/storage validation
+            val (inspected, tempFile) = localStorageManager.stageAndInspectUriStreaming(
+                uri = sourceUri,
+                maxAllowedBytes = maxAllowed,
+                stagingFileProvider = { fileName ->
+                    localStorageManager.createStagingFile(attachmentId, fileName)
+                }
+            )
+            stagedFile = tempFile
 
             val msgType = forceType ?: inferMessageType(inspected.mimeType, inspected.fileName)
 
-            // 3. Duplicate upload prevention: check if identical SHA-256 already completed in OUR GANG
+            // 2. Duplicate upload prevention: check if identical SHA-256 already completed in OUR GANG
             val existingDup = db.collection("attachments")
                 .whereArrayContains("memberUids", uid)
                 .get()
@@ -159,6 +210,8 @@ class MediaTransferRepository(
                 .firstOrNull { it.sha256 == inspected.sha256 && it.uploadStatus == UploadStatus.COMPLETED.name }
 
             if (existingDup != null && existingDup.downloadUrl.isNotBlank()) {
+                localStorageManager.safeDeleteStagingFile(tempFile)
+                stagedFile = null
                 createAttachmentMessageDoc(
                     uid = uid,
                     senderName = senderName,
@@ -177,37 +230,10 @@ class MediaTransferRepository(
                 return@withContext Result.success(existingDup.id)
             }
 
-            // 4. Copy stream into app-managed local folder so upload survives picker URI permission expiration
-            val attachmentId = "att_${System.currentTimeMillis()}_${UUID.randomUUID().toString().take(6)}"
-            val localFile = localStorageManager.targetLocalFile(attachmentId, msgType.name, inspected.fileName)
-            appContext.contentResolver.openInputStream(sourceUri)?.use { input ->
-                FileOutputStream(localFile).use { output ->
-                    val buffer = ByteArray(64 * 1024)
-                    while (true) {
-                        val read = input.read(buffer)
-                        if (read == -1) break
-                        output.write(buffer, 0, read)
-                    }
-                    output.flush()
-                }
-            } ?: return@withContext Result.failure(IllegalStateException("Unable to read selected file"))
+            val storageFileName = localStorageManager.sanitizeFileName(inspected.fileName)
+            val storagePath = "groups/${BuddiesConstants.GROUP_ID}/attachments/$uid/$attachmentId/$storageFileName"
 
-            localMediaDao.upsert(
-                LocalMediaEntity(
-                    attachmentId = attachmentId,
-                    messageId = "",
-                    fileName = inspected.fileName,
-                    mimeType = inspected.mimeType,
-                    category = msgType.name,
-                    sizeBytes = inspected.sizeBytes,
-                    localPath = localFile.absolutePath,
-                    sha256 = inspected.sha256
-                )
-            )
-
-            val storagePath = "groups/${BuddiesConstants.GROUP_ID}/attachments/$uid/$attachmentId/${localFile.name}"
-
-            // 5. Create Firestore Attachment record
+            // 3. Create Firestore Attachment record (chat message is NOT published until upload completes)
             db.collection("attachments").document(attachmentId).set(
                 mapOf(
                     "groupId" to BuddiesConstants.GROUP_ID,
@@ -237,10 +263,10 @@ class MediaTransferRepository(
                 )
             )
 
-            // 6. Enqueue WorkManager resumable background upload
+            // 4. Enqueue WorkManager resumable background upload from staged copy
             val inputData = Data.Builder()
                 .putString(LargeMediaUploadWorker.KEY_ATTACHMENT_ID, attachmentId)
-                .putString(LargeMediaUploadWorker.KEY_LOCAL_PATH, localFile.absolutePath)
+                .putString(LargeMediaUploadWorker.KEY_LOCAL_PATH, tempFile.absolutePath)
                 .putString(LargeMediaUploadWorker.KEY_STORAGE_PATH, storagePath)
                 .putString(LargeMediaUploadWorker.KEY_FILE_NAME, inspected.fileName)
                 .putString(LargeMediaUploadWorker.KEY_MIME_TYPE, inspected.mimeType)
@@ -252,6 +278,7 @@ class MediaTransferRepository(
                 .putString(LargeMediaUploadWorker.KEY_SENDER_PHOTO, senderPhotoUrl)
                 .putLong(LargeMediaUploadWorker.KEY_DURATION_MS, durationMs)
                 .putLong(LargeMediaUploadWorker.KEY_EPOCH, group.keyEpoch)
+                .putBoolean(LargeMediaUploadWorker.KEY_CLEANUP_TEMP, true)
                 .putStringArray(LargeMediaUploadWorker.KEY_MEMBER_UIDS, group.memberUids.ifEmpty { listOf(uid) }.toTypedArray())
                 .build()
 
@@ -273,16 +300,22 @@ class MediaTransferRepository(
 
             Result.success(attachmentId)
         } catch (e: CancellationException) {
+            stagedFile?.let { localStorageManager.safeDeleteStagingFile(it) }
             throw e
         } catch (e: Exception) {
+            stagedFile?.let { localStorageManager.safeDeleteStagingFile(it) }
             Log.e(TAG, "Failed to enqueue upload", e)
-            adminRepository.logAudit("UPLOAD_ERROR", "Upload enqueue failed", e.localizedMessage ?: "Unknown error")
-            Result.failure(e)
+            val errMsg = mapStorageError(e, isUpload = true)
+            adminRepository.logAudit("UPLOAD_ERROR", "Upload enqueue failed", errMsg)
+            Result.failure(IllegalStateException(errMsg, e))
         }
     }
 
     fun cancelUpload(attachmentId: String) {
         WorkManager.getInstance(appContext).cancelUniqueWork("upload_$attachmentId")
+        val prefs = appContext.getSharedPreferences("buddies_upload_sessions", Context.MODE_PRIVATE)
+        prefs.edit().remove(attachmentId).apply()
+        localStorageManager.deleteStagingFilesForAttachment(attachmentId)
         updateTransferProgress(
             ActiveTransferState(
                 id = attachmentId,
@@ -294,6 +327,15 @@ class MediaTransferRepository(
                 status = "CANCELLED"
             )
         )
+        cleanupScope.launch {
+            try {
+                val docRef = db.collection("attachments").document(attachmentId)
+                val snap = docRef.get().await()
+                if (snap.exists() && snap.getString("uploadStatus") == UploadStatus.UPLOADING.name) {
+                    docRef.delete().await()
+                }
+            } catch (_: Exception) { }
+        }
     }
 
     suspend fun createAttachmentMessageDoc(
@@ -375,28 +417,33 @@ class MediaTransferRepository(
         expectedSize: Long,
         expectedSha256: String
     ): Result<File> = withContext(Dispatchers.IO) {
+        val targetFile = localStorageManager.targetLocalFile(attachmentId, category, fileName)
+        if (targetFile.exists() && expectedSize > 0L && targetFile.length() == expectedSize) {
+            localMediaDao.upsert(
+                LocalMediaEntity(
+                    attachmentId = attachmentId,
+                    messageId = messageId,
+                    fileName = fileName,
+                    mimeType = mimeType,
+                    category = category,
+                    sizeBytes = targetFile.length(),
+                    localPath = targetFile.absolutePath,
+                    sha256 = expectedSha256
+                )
+            )
+            return@withContext Result.success(targetFile)
+        }
+
+        if (!inFlightDownloads.add(attachmentId)) {
+            return@withContext Result.failure(IllegalStateException("Download is already in progress"))
+        }
+
+        val partFile = File(targetFile.parentFile, "${targetFile.name}.part")
         try {
             requireUserId()
             val avail = localStorageManager.availableInternalBytes()
             if (avail < expectedSize + 25L * 1024L * 1024L) {
                 return@withContext Result.failure(IllegalStateException("Insufficient device storage to download file"))
-            }
-
-            val targetFile = localStorageManager.targetLocalFile(attachmentId, category, fileName)
-            if (targetFile.exists() && targetFile.length() == expectedSize && expectedSize > 0) {
-                localMediaDao.upsert(
-                    LocalMediaEntity(
-                        attachmentId = attachmentId,
-                        messageId = messageId,
-                        fileName = fileName,
-                        mimeType = mimeType,
-                        category = category,
-                        sizeBytes = targetFile.length(),
-                        localPath = targetFile.absolutePath,
-                        sha256 = expectedSha256
-                    )
-                )
-                return@withContext Result.success(targetFile)
             }
 
             updateTransferProgress(
@@ -411,7 +458,10 @@ class MediaTransferRepository(
                 )
             )
 
-            val task = storage.reference.child(storagePath).getFile(targetFile)
+            partFile.parentFile?.mkdirs()
+            if (partFile.exists()) partFile.delete()
+
+            val task = storage.reference.child(storagePath).getFile(partFile)
             task.addOnProgressListener { snap ->
                 val total = snap.totalByteCount.coerceAtLeast(expectedSize).coerceAtLeast(1L)
                 val pct = ((snap.bytesTransferred * 100L) / total).toInt().coerceIn(0, 100)
@@ -432,7 +482,7 @@ class MediaTransferRepository(
             // Verify file integrity if SHA-256 was recorded
             if (expectedSha256.isNotBlank()) {
                 val digest = MessageDigest.getInstance("SHA-256")
-                targetFile.inputStream().use { input ->
+                partFile.inputStream().use { input ->
                     val buf = ByteArray(64 * 1024)
                     while (true) {
                         val read = input.read(buf)
@@ -442,9 +492,15 @@ class MediaTransferRepository(
                 }
                 val actualSha = digest.digest().joinToString("") { "%02x".format(it) }
                 if (actualSha != expectedSha256) {
-                    targetFile.delete()
+                    partFile.delete()
                     throw IllegalStateException("File integrity verification failed (SHA-256 mismatch)")
                 }
+            }
+
+            if (targetFile.exists()) targetFile.delete()
+            if (!partFile.renameTo(targetFile)) {
+                partFile.copyTo(targetFile, overwrite = true)
+                partFile.delete()
             }
 
             localMediaDao.upsert(
@@ -472,8 +528,11 @@ class MediaTransferRepository(
             )
             Result.success(targetFile)
         } catch (e: CancellationException) {
+            if (partFile.exists()) partFile.delete()
             throw e
         } catch (e: Exception) {
+            if (partFile.exists()) partFile.delete()
+            val errMsg = mapStorageError(e, isUpload = false)
             updateTransferProgress(
                 ActiveTransferState(
                     id = attachmentId,
@@ -483,13 +542,18 @@ class MediaTransferRepository(
                     bytesTransferred = 0L,
                     totalBytes = expectedSize,
                     status = "FAILED",
-                    errorMessage = e.localizedMessage ?: "Download failed"
+                    errorMessage = errMsg
                 )
             )
-            adminRepository.logAudit("UPLOAD_ERROR", "Download failed: $fileName", e.localizedMessage ?: "")
-            Result.failure(e)
+            adminRepository.logAudit("UPLOAD_ERROR", "Download failed: $fileName", errMsg)
+            Result.failure(IllegalStateException(errMsg, e))
+        } finally {
+            inFlightDownloads.remove(attachmentId)
         }
     }
+
+    suspend fun exportAttachmentToUri(localPath: String, destinationUri: Uri): Result<Unit> =
+        localStorageManager.exportFileToUri(File(localPath), destinationUri)
 
     suspend fun deleteCloudAttachmentAsOwner(attachment: AttachmentRecord): Result<Unit> = try {
         requireUserId()

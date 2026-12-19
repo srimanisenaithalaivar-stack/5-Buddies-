@@ -308,6 +308,14 @@ class MainBuddiesViewModel(
         }
     }
 
+    fun exportAttachmentToUri(localPath: String, destinationUri: Uri) {
+        viewModelScope.launch {
+            mediaRepo.exportAttachmentToUri(localPath, destinationUri)
+                .onSuccess { showToast("Saved copy successfully") }
+                .onFailure { showToast(it.localizedMessage ?: "Failed to save copy") }
+        }
+    }
+
     // --- LOCAL STORAGE MANAGEMENT ---
 
     fun refreshStorageBreakdown() {

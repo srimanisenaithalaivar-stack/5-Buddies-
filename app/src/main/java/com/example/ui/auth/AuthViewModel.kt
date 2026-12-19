@@ -34,8 +34,8 @@ class AuthViewModel(
     val uiState = _uiState.asStateFlow()
 
     fun updatePhoneNumber(value: String) {
-        val digits = value.filter { it.isDigit() }.take(12)
-        _uiState.update { it.copy(phoneNumber = digits, errorMessage = null) }
+        val filtered = value.filterIndexed { idx, ch -> ch.isDigit() || (idx == 0 && ch == '+') }.take(16)
+        _uiState.update { it.copy(phoneNumber = filtered, errorMessage = null) }
     }
 
     fun updateOtpCode(value: String) {
@@ -89,12 +89,14 @@ class AuthViewModel(
     }
 
     fun sendOtp(activity: Activity) {
-        val digits = _uiState.value.phoneNumber.trim()
-        if (digits.length < 10) {
-            _uiState.update { it.copy(errorMessage = "Enter a valid 10-digit mobile number") }
+        val normalizedResult = AuthRepository.validateAndNormalizeE164(
+            countryCode = _uiState.value.countryCode,
+            rawNumber = _uiState.value.phoneNumber
+        )
+        val e164 = normalizedResult.getOrElse { err ->
+            _uiState.update { it.copy(errorMessage = err.message ?: "Enter a valid mobile number") }
             return
         }
-        val e164 = "${_uiState.value.countryCode}$digits"
         _uiState.update { it.copy(isLoading = true, errorMessage = null) }
         authRepository.sendPhoneOtp(
             activity = activity,
@@ -141,7 +143,11 @@ class AuthViewModel(
                 },
                 onFailure = { e ->
                     _uiState.update {
-                        it.copy(isLoading = false, errorMessage = e.localizedMessage ?: "Invalid or expired OTP")
+                        it.copy(
+                            isLoading = false,
+                            errorMessage = e.message?.takeIf { m -> m.isNotBlank() }
+                                ?: AuthRepository.mapOtpVerifyError(e)
+                        )
                     }
                 }
             )

@@ -3,7 +3,10 @@ package com.example.ui.chat
 import android.content.Intent
 import android.graphics.Bitmap
 import android.graphics.pdf.PdfRenderer
+import android.net.Uri
 import android.os.ParcelFileDescriptor
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -29,10 +32,13 @@ import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Description
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.OpenInNew
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Share
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material3.Button
@@ -106,11 +112,20 @@ fun MediaViewerScreen(
     activeTransfer: ActiveTransferState?,
     resolvedLocalPath: String?,
     onStartDownload: () -> Unit,
+    onExportToUri: (String, Uri) -> Unit = { _, _ -> },
     onBack: () -> Unit
 ) {
     val context = LocalContext.current
     val effectivePath = listOfNotNull(resolvedLocalPath, localPath.takeIf { it.isNotBlank() })
         .firstOrNull { File(it).exists() }
+
+    val exportLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.CreateDocument(mimeType.ifBlank { "*/*" })
+    ) { destinationUri ->
+        if (destinationUri != null && effectivePath != null) {
+            onExportToUri(effectivePath, destinationUri)
+        }
+    }
 
     LaunchedEffect(attachmentId, effectivePath) {
         if (effectivePath == null && storagePath.isNotBlank() && activeTransfer == null) {
@@ -146,19 +161,28 @@ fun MediaViewerScreen(
                 },
                 actions = {
                     if (effectivePath != null) {
-                        IconButton(onClick = {
-                            val uri = FileProvider.getUriForFile(
-                                context,
-                                "${context.packageName}.fileprovider",
-                                File(effectivePath)
-                            )
-                            val share = Intent(Intent.ACTION_SEND).apply {
-                                type = mimeType.ifBlank { "*/*" }
-                                putExtra(Intent.EXTRA_STREAM, uri)
-                                addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                            }
-                            context.startActivity(Intent.createChooser(share, "Share $fileName"))
-                        }) {
+                        IconButton(
+                            onClick = { exportLauncher.launch(fileName.ifBlank { "attachment" }) },
+                            modifier = Modifier.testTag("media_viewer_export")
+                        ) {
+                            Icon(Icons.Default.Save, contentDescription = "Save a copy")
+                        }
+                        IconButton(
+                            onClick = {
+                                val uri = FileProvider.getUriForFile(
+                                    context,
+                                    "${context.packageName}.fileprovider",
+                                    File(effectivePath)
+                                )
+                                val share = Intent(Intent.ACTION_SEND).apply {
+                                    type = mimeType.ifBlank { "*/*" }
+                                    putExtra(Intent.EXTRA_STREAM, uri)
+                                    addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                                }
+                                context.startActivity(Intent.createChooser(share, "Share $fileName"))
+                            },
+                            modifier = Modifier.testTag("media_viewer_share")
+                        ) {
                             Icon(Icons.Default.Share, contentDescription = "Share media")
                         }
                     }
@@ -182,25 +206,66 @@ fun MediaViewerScreen(
                         modifier = Modifier.padding(24.dp),
                         horizontalAlignment = Alignment.CenterHorizontally
                     ) {
-                        CircularProgressIndicator()
+                        val isFailed = activeTransfer?.status == "FAILED" || activeTransfer?.status == "CANCELLED"
+                        val isRunning = activeTransfer?.status == "RUNNING" || activeTransfer?.status == "PAUSED"
+                        if (isFailed) {
+                            Icon(
+                                imageVector = Icons.Default.ErrorOutline,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.error,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        } else if (isRunning) {
+                            CircularProgressIndicator()
+                        } else {
+                            Icon(
+                                imageVector = Icons.Default.Download,
+                                contentDescription = null,
+                                tint = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.size(40.dp)
+                            )
+                        }
                         Spacer(Modifier.height(14.dp))
                         Text(fileName, style = MaterialTheme.typography.titleMedium)
                         Spacer(Modifier.height(6.dp))
-                        if (activeTransfer != null) {
-                            Text(
-                                "${activeTransfer.progressPercent}% of ${formatBytes(activeTransfer.totalBytes)}",
-                                style = MaterialTheme.typography.bodySmall
-                            )
-                            Spacer(Modifier.height(8.dp))
-                            LinearProgressIndicator(
-                                progress = { activeTransfer.progressPercent / 100f },
-                                modifier = Modifier.fillMaxWidth()
-                            )
-                        } else {
-                            Button(onClick = onStartDownload) {
-                                Icon(Icons.Default.Download, contentDescription = null)
-                                Spacer(Modifier.width(8.dp))
-                                Text("Download (${formatBytes(fileSize)})")
+                        when {
+                            isFailed -> {
+                                Text(
+                                    activeTransfer?.errorMessage?.ifBlank { "Download failed." }
+                                        ?: "Download failed.",
+                                    style = MaterialTheme.typography.bodySmall,
+                                    color = MaterialTheme.colorScheme.error
+                                )
+                                Spacer(Modifier.height(12.dp))
+                                Button(
+                                    onClick = onStartDownload,
+                                    modifier = Modifier.testTag("media_viewer_retry")
+                                ) {
+                                    Icon(Icons.Default.Refresh, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Retry Download")
+                                }
+                            }
+                            isRunning && activeTransfer != null -> {
+                                Text(
+                                    "${activeTransfer.progressPercent}% of ${formatBytes(activeTransfer.totalBytes)}",
+                                    style = MaterialTheme.typography.bodySmall
+                                )
+                                Spacer(Modifier.height(8.dp))
+                                LinearProgressIndicator(
+                                    progress = { activeTransfer.progressPercent / 100f },
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            else -> {
+                                Button(
+                                    onClick = onStartDownload,
+                                    modifier = Modifier.testTag("media_viewer_download")
+                                ) {
+                                    Icon(Icons.Default.Download, contentDescription = null)
+                                    Spacer(Modifier.width(8.dp))
+                                    Text("Download (${formatBytes(fileSize)})")
+                                }
                             }
                         }
                     }

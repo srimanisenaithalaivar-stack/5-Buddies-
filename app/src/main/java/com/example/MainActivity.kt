@@ -448,6 +448,7 @@ private fun AuthenticatedBuddiesApp(
                                     )
                                 )
                             },
+                            onExportToUri = vm::exportAttachmentToUri,
                             onBack = { navController.popBackStack() }
                         )
                     }
